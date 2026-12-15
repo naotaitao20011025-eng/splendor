@@ -500,10 +500,9 @@ const TARGET=15, MAXGEM=10;
 /* ===== AI 难度 ===== 以最强为 100% 基准 */
 const LEVELS=[
   {name:'25%',  noise:2.2, greedy:true },
-  {name:'50%',  noise:0.8,  depth:16, opp:28, w:0.45},
-  {name:'75%',  noise:0.15, depth:999,opp:999,w:0.72, deep3:8},
-  // 100%：三层全宽——候选、对手应对、我的再应对都不截断
-  {name:'100%', noise:0,    depth:999,opp:999,w:0.97, deep3:999}
+  {name:'50%',  noise:0.8,  depth:2, branch:6,  time:90 },
+  {name:'75%',  noise:0.15, depth:4, branch:10, time:260 },
+  {name:'100%', noise:0,    depth:6, branch:16, time:750 }
 ];
 
 /* ===== 卡表 ===== */
@@ -1024,13 +1023,107 @@ function aiTurn(){
   // 先把提示画出来，再算，不然同步计算会把画面卡住，看着像没反应
   setTimeout(aiThink, 50);
 }
+const AI_BIG=1e15, AI_TIMEOUT={};
+function otherWho(w){return w==='me'?'ai':'me'}
+function terminalValue(S,pers){
+  const a=S.players.ai,b=S.players.me,ac=cardN(a),bc=cardN(b);
+  let sign=0;
+  if(a>b||(a===b&&ac<bc))sign=1;
+  else if(b>a||(a===b&&bc<ac))sign=-1;
+  if(sign)return (pers==='ai'?sign:-sign)*1000000+(a-b)*1000+(bc-ac)*20;
+  return 0;
+}
+function moveHeuristic(S,turn,m){
+  if(m.t==='buy')return 1000+m.c.pts*70+(m.c.pts>=4?25:0)+(m.L||0)*3;
+  if(m.t==='res'){
+    const op=S.players[otherWho(turn)];
+    return 150+m.c.pts*18+(canBuy(op,m.c)?45:0);
+  }
+  const p=S.players[turn];let w=0;
+  for(const c of (m.gs||[])){
+    for(const L of [1,2,3])for(const card of S.rows[L]){
+      const need=(card.cost[c]||0)-(p.cards[c]||0)-(p.gems[c]||0);
+      if(need>0)w+=Math.min(3,need)*(card.pts+1);
+    }
+  }
+  return 20+w;
+}
+function orderedAIMoves(S,turn,limit){
+  const a=allMoves(S,turn);
+  if(!a.length)return a;
+  a.sort((x,y)=>moveHeuristic(S,turn,y)-moveHeuristic(S,turn,x));
+  return limit&&a.length>limit?a.slice(0,limit):a;
+}
+function searchFinalMove(S,turn,pers,deadline){
+  const moves=orderedAIMoves(S,turn,9999);
+  if(!moves.length)return terminalValue(S,pers);
+  const maxing=turn===pers;let best=maxing?-AI_BIG:AI_BIG;
+  for(const m of moves){
+    if(performance.now()>deadline)throw AI_TIMEOUT;
+    const v=terminalValue(applyMove(S,turn,m),pers);
+    if(maxing){if(v>best)best=v}else{if(v<best)best=v}
+  }
+  return best;
+}
+function searchAI(S,turn,depth,alpha,beta,pers,cfg,deadline,finalRound){
+  if(finalRound)return searchFinalMove(S,turn,pers,deadline);
+  if(performance.now()>deadline)throw AI_TIMEOUT;
+  if(depth<=0)return evalState(S,pers);
+  const moves=orderedAIMoves(S,turn,cfg.branch||10);
+  if(!moves.length)return evalState(S,pers);
+  const maxing=turn===pers;let best=maxing?-AI_BIG:AI_BIG;
+  for(const m of moves){
+    if(performance.now()>deadline)throw AI_TIMEOUT;
+    const S2=applyMove(S,turn,m);
+    const over=S2.players.me.pts>=TARGET||S2.players.ai.pts>=TARGET;
+    const v=over?searchFinalMove(S2,otherWho(turn),pers,deadline):searchAI(S2,otherWho(turn),depth-1,alpha,beta,pers,cfg,deadline,false);
+    if(maxing){
+      if(v>best)best=v;if(best>alpha)alpha=best;if(alpha>=beta)break;
+    }else{
+      if(v<best)best=v;if(best<beta)beta=best;if(alpha>=beta)break;
+    }
+  }
+  return best;
+}
+function strongChoose(S0,who,cfg){
+  let moves=orderedAIMoves(S0,who,9999);
+  if(!moves.length)return null;
+  if(S0.finalRound){
+    const deadline=performance.now()+(cfg.time||300);let best=moves[0],bv=who==='ai'?-AI_BIG:AI_BIG;
+    for(const m of moves){
+      if(performance.now()>deadline)break;
+      const v=terminalValue(applyMove(S0,who,m),who);
+      if(who==='ai'?v>bv:v<bv){bv=v;best=m}
+    }
+    return best;
+  }
+  const deadline=performance.now()+(cfg.time||350);
+  let best=null,bestV=-AI_BIG;
+  for(let d=1;d<=(cfg.depth||4);d++){
+    let local=null,localV=-AI_BIG;
+    try{
+      for(const m of moves){
+        if(performance.now()>deadline)throw AI_TIMEOUT;
+        const S1=applyMove(S0,who,m);
+        const over=S1.players.me.pts>=TARGET||S1.players.ai.pts>=TARGET;
+        let v=over?searchFinalMove(S1,otherWho(who),who,deadline):searchAI(S1,otherWho(who),d-1,-AI_BIG,AI_BIG,who,cfg,deadline,false);
+        if(cfg.noise>0)v+=(Math.random()*2-1)*cfg.noise;
+        if(v>localV){localV=v;local={v,m}}
+      }
+      if(local){best=local;bestV=localV}
+    }catch(e){if(e===AI_TIMEOUT)break;throw e}
+    if(d>=(cfg.depth||4))break;
+  }
+  if(best)return best.m;
+  let bv=-AI_BIG,bm=moves[0];
+  for(const m of moves){const v=evalState(applyMove(S0,who,m),who);if(v>bv){bv=v;bm=m}}
+  return bm;
+}
 function aiThink(){
   if(G.over)return;
   const lv=LEVELS[DIFF], who='ai';
   const moves=allMoves(G,who);
   if(!moves.length){endTurn();return;}
-
-  // 25% 档：贪心/半随机
   if(DIFF===0){
     const buys=moves.filter(m=>m.t==='buy');
     if(buys.length&&Math.random()<0.7){
@@ -1041,68 +1134,9 @@ function aiThink(){
     const pool=(g.length&&Math.random()<0.85)?g:moves;
     execAI(pool[Math.random()*pool.length|0]);return;
   }
-
-  // 第一遍：只看自己这一步走完变成什么样（不做对手建模，快）
-  const opNow=G.players[who==='me'?'ai':'me'];
-  const shallow=moves.map(m=>{
-    const S=applyMove(G,who,m);
-    let v=evalState(S,who);
-    if(m.t==='buy')v+=4+m.c.pts*2.4;
-    if(m.t==='res'){
-      if(m.c.pts>=3)v+=1.8;
-      // 抢走对手现在就能买的高分卡，等于同时赚两分
-      if(m.c.pts>=2&&canBuy(opNow,m.c))v+=2.6;
-    }
-    if(lv.noise>0)v+=Math.random()*lv.noise;
-    return {v,m};
-  }).sort((a,b)=>b.v-a.v);
-
-  // 第二遍：逐个算"我走完之后，你最好的那一手能把局面压到多低"
-  // 分片算：每个候选算完就让出主线程，页面不会僵住
-  const myG=G;
-  let best={v:-1e18, m:shallow[0].m};
-  const deep=Math.min(lv.depth, shallow.length);
-  let i=0;
-
-  function evaluate(idx){
-    const cand=shallow[idx];
-    const S=applyMove(G,who,cand.m);
-    let om=allMoves(S,'me');
-    if(om.length>lv.opp){
-      om=om.slice().sort(()=>Math.random()-0.5).slice(0,lv.opp);
-    }
-    let worst=1e18;
-    for(const o of om){
-      const S2=applyMove(S,'me',o);
-      let v=evalState(S2,who);
-      if(lv.deep3){
-        const my=allMoves(S2,who);
-        if(my.length){
-          let best3=-1e18;
-          const lim=Math.min(lv.deep3===true?6:lv.deep3, my.length);
-          for(let k=0;k<lim;k++){
-            const v3=evalState(applyMove(S2,who,my[k]),who);
-            if(v3>best3)best3=v3;
-          }
-          if(best3>v)v=best3;
-        }
-      }
-      if(v<worst)worst=v;
-    }
-    const total = om.length ? cand.v*(1-lv.w) + worst*lv.w : cand.v;
-    if(total>best.v) best={v:total, m:cand.m};
-  }
-
-  function chunk(){
-    if(G!==myG || G.over) return;      // 中途重开/结束了就停手
-    if(i>=deep){ execAI(best.m); return; }
-    try{ evaluate(i); }catch(e){}
-    i++;
-    setTimeout(chunk, 0);
-  }
-  chunk();
+  const mv=strongChoose(G,who,lv);
+  execAI(mv);
 }
-
 function execAI(mv){
   if(!mv){endTurn();return;}
   const p=G.players.ai;
