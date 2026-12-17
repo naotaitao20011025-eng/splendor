@@ -479,6 +479,137 @@ test('B12b · 金币耗尽可继续预留，重开后恢复正常文案', ({get,
   assert.ok(el('sRes').textContent.includes('+1金币'));
 });
 
+// AI 强化回归。构造局面只改变公开牌和资源，不使用固定的发牌结果作为答案。
+function testBoard(s,ids){
+  const g=s.get(), deck=deckOf(s.ctx);
+  g.turn='ai';
+  g.rows={1:[],2:[],3:[]};
+  g.nobles=[];
+  for(const id of ids)g.rows[deck[id].lv].push(deck[id]);
+  for(const lv of [1,2,3])g.decks[lv]=deck.filter((c,i)=>c.lv===lv && !ids.includes(i));
+  return g;
+}
+function chooseForTest(s,d=2){
+  return s.ctx.strongChoose(s.get(),s.get().turn,{depth:d,time:750,noise:0,branch:12});
+}
+test('AI01 · 拦截对手的零分贵族胜着', s=>{
+  const g=testBoard(s,[37,2,3,8,10,33]);
+  g.nobles=[s.ctx.buildNobles()[7]];
+  const p=g.players.me;
+  p.pts=12;
+  Object.assign(p.cards,{white:3,blue:3,green:2});
+  const m=chooseForTest(s);
+  assert.equal(m.t,'res');
+  assert.equal(m.c.id,'c37');
+  assert.equal(s.ctx.winningThreat(s.ctx.applyMove(g,'ai',m),'ai'),null);
+});
+test('AI02 · 购买自己预留的牌直接获胜', s=>{
+  const g=testBoard(s,[33,37,8,10,2]);
+  const p=g.players.ai;
+  p.reserved.push(g.rows[3].pop());
+  p.pts=11;
+  p.cards.white=3;
+  s.gems('ai',{white:4});
+  const mv=chooseForTest(s);
+  assert.equal(mv.t,'buy');
+  assert.equal(mv.L,0);
+  assert.equal(mv.c.id,'c33');
+  assert.equal(s.ctx.applyMove(g,'ai',mv).players.ai.pts,15);
+});
+test('AI03 · 搜索不读取暗牌顺序，不修改原局面', s=>{
+  const g=s.get();
+  g.turn='ai';
+  const visible=()=>JSON.stringify([g.rows,g.nobles,g.players,g.pool,g.turn]);
+  const before=visible();
+  for(const lv of [1,2,3])Object.defineProperty(g.decks,lv,{get(){throw Error('尝试查看牌堆 '+lv);}});
+  const mv=chooseForTest(s);
+  assert.ok(s.ctx.legalAction(g,'ai',mv));
+  assert.equal(visible(),before);
+});
+test('AI04 · 超限时保住预留胜牌需要的四枚同色筹码', s=>{
+  const g=testBoard(s,[10,1,2]);
+  const p=g.players.ai;
+  p.reserved.push(g.rows[2].pop());
+  p.pts=13;
+  p.cards.red=1;
+  s.gems('ai',{red:4,blue:2,green:2,black:2,white:1});
+  s.ctx.autoReturn(g,p);
+  assert.equal(p.gems.red,4);
+  assert.equal(count(p),10);
+  assert.ok(s.ctx.canBuy(p,p.reserved[0]));
+});
+test('AI05 · 选择能一手凑齐预留牌费用的同色双枚', s=>{
+  const g=testBoard(s,[44]);
+  const p=g.players.ai;
+  p.reserved.push(g.rows[2].pop());
+  p.pts=12;
+  p.cards.green=4;
+  const m=chooseForTest(s,1);
+  assert.equal(m.t,'gems');
+  assert.equal(m.gs.join(','),'green,green');
+});
+test('AI06 · 末轮已有合格贵族时不为零分多买一张卡', s=>{
+  const g=testBoard(s,[37]);
+  g.nobles=[s.ctx.buildNobles()[7]];
+  g.finalRound=true;
+  g.players.me.pts=15;
+  g.players.me.cards.black=10;
+  const p=g.players.ai;
+  Object.assign(p.cards,{white:3,blue:3,green:3});
+  p.pts=12;
+  const mv=chooseForTest(s);
+  assert.notEqual(mv.t,'buy');
+  const later=s.ctx.applyMove(g,'ai',mv);
+  assert.ok(later.over && s.ctx.terminalValue(later,'ai')>0);
+  assert.equal(s.ctx.lastReply(g,'me'),s.ctx.terminalValue(later,'me'));
+});
+test('AI07 · 搜索中纳入取筹而非只保留预留动作', s=>{
+  const g=s.get();
+  g.turn='ai';
+  const ordered=s.ctx.orderedAIMoves(g,'ai',6);
+  assert.ok(ordered.some(m=>m.t==='gems'));
+  assert.ok(ordered.every(m=>s.ctx.legalAction(g,'ai',m)));
+});
+test('AI08 · 满十枚换筹后主动改变手牌，不重复原组合', s=>{
+  const g=testBoard(s,[]);
+  s.gems('ai',ten);
+  const before=s.ctx.handKey(g.players.ai);
+  const next=s.ctx.applyMove(g,'ai',{t:'gems',gs:['white','blue','green']});
+  assert.equal(count(next.players.ai),10);
+  assert.notEqual(s.ctx.handKey(next.players.ai),before);
+  assert.equal(s.ctx.handKey(g.players.ai),before);
+  assert.equal(g.players.ai.recentHands,undefined);
+});
+test('AI09 · 接连满手换筹后买入或预留，且重开后丢弃旧记录',s=>{
+  const g=testBoard(s,[7,8,26,69]);
+  s.gems('ai',ten);
+  g.players.ai.recentHands=['3,1,2,2,2','2,1,3,2,2'];
+  const m=chooseForTest(s);
+  assert.ok(m.t==='buy'||m.t==='res');
+  const after=s.ctx.applyMove(g,'ai',m);
+  assert.equal(after.players.ai.recentHands,undefined);
+  assert.equal(g.players.ai.recentHands.length,2);
+  s.el('restartBtn').click();
+  assert.equal(s.get().players.ai.recentHands,undefined);
+});
+test('AI10 · 快速计算的末手结果和穷举全部合法动作相同', ()=>{
+  for(let seed=41;seed<81;seed++){
+    const s=start(seed),g=s.get(),p=g.players.ai;
+    g.finalRound=true;
+    g.turn='ai';
+    g.players.me.pts=15+seed%4;
+    p.pts=9+seed%6;
+    g.players.me.cards.black=11;
+    s.gems('ai',{white:1,blue:1,green:1,gold:seed%3});
+    for(const [i,c] of Object.keys(p.cards).entries())p.cards[c]=(seed*(i+1)+i)%5;
+    p.reserved.push(g.decks[2].pop());
+    const moves=s.ctx.allMoves(g,'ai');
+    const values=moves.map(m=>s.ctx.terminalValue(s.ctx.applyMove(g,'ai',m),'ai'));
+    assert.equal(s.ctx.lastReply(g,'ai'),Math.max(...values));
+    assert.equal(s.ctx.lastReply(g,'me'),-Math.max(...values)||0);
+  }
+});
+
 console.log('定向检查通过 '+passed+' 项，未通过 '+failed+' 项。');
 
 // 从正常开局运行，不直接设置分数、牌或宝石。只设置难度和固定随机序列。
