@@ -1,5 +1,6 @@
 /**
  * node tests/ai-duel.cjs before.html index.html [firstSeed=101] [pairs=1] [timeLimit=750]
+ * 设置环境变量 TRACE=1 时在每局数据里附带双方逐步操作。
  * 仅在受信任的项目版本上运行。旧版、新版各执一次先手，使用相同的初始牌序。
  * 默认取两个版本自己的最高难度配置。缩短时间的对局只用于调试。
  */
@@ -43,6 +44,7 @@ function match(seed,firstNew){
   assert.equal(JSON.stringify(g.nobles),JSON.stringify(original.nobles));
   const stats={me:{ms:0,buy:0,gems:0,res:0},ai:{ms:0,buy:0,gems:0,res:0}};
   let ply=0;
+  const history=[];
   while(!g.over && ply<160){
     const who=g.turn,bot=engines[who],snapshot=JSON.stringify(g),t=performance.now();
     const move=bot.choose(g);
@@ -57,7 +59,8 @@ function match(seed,firstNew){
       assert.equal(g.pool[c]+g.players.me.gems[c]+g.players.ai.gems[c],c==='gold'?5:4);
     }
     ply++;
-    if(process.env.TRACE)console.error(ply,who,move.t,move.c?.id||move.gs.join('/'),g.players.me.pts,g.players.ai.pts);
+    if(process.env.TRACE)history.push({ply,who,action:move.t,target:move.c?.id??move.gs,score:[g.players.me.pts,g.players.ai.pts]});
+
   }
   const [p,q]=names.map(n=>g.players[n]);
   const v=fresh.comparePlayers(p,q);
@@ -67,7 +70,7 @@ function match(seed,firstNew){
   else draws++;
   console.log(JSON.stringify({seed,firstNew,turns:ply/2,result:!g.over?'unfinished':v>0?'win':v<0?'loss':'draw',
     score:[p.pts,q.pts],cards:[fresh.cardN(p),fresh.cardN(q)],nobles:[p.nobles.length,q.nobles.length],
-    stats:names.map(n=>stats[n])}));
+    history:process.env.TRACE?history:undefined,stats:names.map(n=>stats[n])}));
 }
 for(let i=0;i<Number(pairs);i++){
   match(Number(first)+i,true);

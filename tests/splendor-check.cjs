@@ -610,6 +610,71 @@ test('AI10 · 快速计算的末手结果和穷举全部合法动作相同', ()=
   }
 });
 
+test('AI11 · 同色两枚与另一种颜色至少分两手拿',s=>{
+  const g=s.get(),p=g.players.ai;
+  const c=deckOf(s.ctx)[7];
+  assert.equal(s.ctx.supplyTurns(g,p,c,3),2);
+  s.gems('ai',{gold:1});
+  assert.equal(s.ctx.supplyTurns(g,p,c,3),1);
+});
+test('AI12 · 一枚金币不能同时补两种颜色，预留满时也不能再拿金',s=>{
+  const g=s.get(),p=g.players.ai;
+  const c={cost:{blue:2,black:2}};
+  s.gems('ai',{gold:1});
+  assert.equal(s.ctx.supplyTurns(g,p,c,4),2);
+  s.gems('me',{black:4});
+  p.reserved=deckOf(s.ctx).slice(0,3);
+  assert.equal(s.ctx.supplyTurns(g,p,c,4),5);
+  p.reserved.pop();
+  assert.equal(s.ctx.supplyTurns(g,p,c,4),2);
+});
+test('AI13 · 7 枚同色即便储备满，也不能连拿双枚',s=>{
+  const g=s.get(),p=g.players.ai,c={cost:{red:7}};
+  assert.equal(s.ctx.supplyTurns(g,p,c,7),5);
+  p.cards.red=2;
+  assert.equal(s.ctx.supplyTurns(g,p,c,5),4);
+  p.cards.red=3;
+  assert.equal(s.ctx.supplyTurns(g,p,c,4),3);
+});
+test('AI14 · 不同模拟分支独立，购买预留、补牌和拿筹都不污染上层状态',s=>{
+  const g=s.get(),p=g.players.ai;
+  g.turn='ai';
+  Object.assign(p.cards,{white:5,red:5,green:5,black:5,blue:5});
+  p.reserved.push(g.decks[1].pop());
+  const before=JSON.stringify(g);
+  const moves=s.ctx.allMoves(g,'ai');
+  assert.ok(moves.some(m=>m.t==='buy'&&m.L===0));
+  const branches=moves.map(m=>s.ctx.applyMove(g,'ai',m));
+  const snapshot=JSON.stringify(branches);
+  for(const next of branches){
+    for(const move of s.ctx.allMoves(next,'me'))s.ctx.applyMove(next,'me',move);
+  }
+  assert.equal(JSON.stringify(g),before);
+  assert.equal(JSON.stringify(branches),snapshot);
+});
+test('AI15 · 能挡对手或能立刻解锁高分牌的预留不扣分',s=>{
+  const g=testBoard(s,[7,10,33]);
+  const p=g.players.ai;
+  p.reserved.push(g.rows[2].pop());
+  p.cards.red=1;
+  s.gems('ai',{red:3});
+  const mv={t:'res',c:g.rows[3][0],L:3};
+  const cost=()=>s.ctx.reserveCost(g,s.ctx.applyMove(g,'ai',mv),'ai',mv,true);
+  assert.equal(cost(),0);
+  p.reserved=[];
+  assert.ok(cost()>0);
+  g.players.me.cards.white=7;
+  assert.equal(cost(),0);
+});
+test('AI16 · 开局同样两张发展卡，先覆盖两种颜色',s=>{
+  const g=testBoard(s,[]),p=g.players.ai;
+  p.cards.green=2;
+  const stacked=s.ctx.positionValue(g,'ai');
+  p.cards.green=1;
+  p.cards.black=1;
+  assert.ok(s.ctx.positionValue(g,'ai')>stacked);
+});
+
 console.log('定向检查通过 '+passed+' 项，未通过 '+failed+' 项。');
 
 // 从正常开局运行，不直接设置分数、牌或宝石。只设置难度和固定随机序列。

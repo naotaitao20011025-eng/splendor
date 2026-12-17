@@ -1046,22 +1046,19 @@ function allMoves(S,who){
   for(const c of av)if(S.pool[c]>=4)out.push({t:'gems',gs:[c,c]});
   return out;
 }
-// 手写浅拷贝：只复制会被改动的层，比 JSON 深拷贝快一个数量级，
-// 这样同样的时间能多算好几倍的走法
-function cloneState(S){
-  const cp=p=>({...p, gems:{...p.gems}, cards:{...p.cards}, reserved:p.reserved.slice(), nobles:p.nobles.slice()});
-  return {
-    turn:S.turn, over:S.over, finalRound:S.finalRound,
-    pool:{...S.pool},
-    decks:{1:S.decks[1].slice(),2:S.decks[2].slice(),3:S.decks[3].slice()},
-    rows:{1:S.rows[1].slice(),2:S.rows[2].slice(),3:S.rows[3].slice()},
-    nobles:S.nobles.slice(),
-    players:{me:cp(S.players.me), ai:cp(S.players.ai)},
-    log:S.log
-  };
+// 搜索只复制本手会写入的状态。对手、未变化的行和卡牌对象保持只读。
+function cloneState(S,who,mv){
+  const p=S.players[who], L=mv.L;
+  const player={...p,gems:{...p.gems},nobles:p.nobles.slice()};
+  if(mv.t==='buy')player.cards={...p.cards};
+  if(mv.t==='res'||L===0)player.reserved=p.reserved.slice();
+  const rows=L?{...S.rows,[L]:S.rows[L].slice()}:S.rows;
+  const decks=L && S.decks[L].length?{...S.decks,[L]:S.decks[L].slice()}:S.decks;
+  return {turn:S.turn,over:S.over,finalRound:S.finalRound,pool:{...S.pool},
+    decks,rows,nobles:S.nobles.slice(),players:{...S.players,[who]:player},log:S.log};
 }
 function applyMove(S0,who,mv){
-  const S=cloneState(S0);
+  const S=cloneState(S0,who,mv);
   // 搜索节点只使用 allMoves 返回的合法动作，和实战共用执行及结算规则。
   playAction(S,who,mv);
   settleAutomatically(S,who);
@@ -1069,6 +1066,7 @@ function applyMove(S0,who,mv){
   return S;
 }
 /* ===== 局面评估：分数、折扣、贵族，以及可实际兑现的下一笔购买 ===== */
+const NOBLE_VALUE=[230,133,74,43,26,16,9,5,2,0];
 function noblePressure(S,p,op){
   let v=0;
   for(const n of S.nobles){
@@ -1078,7 +1076,7 @@ function noblePressure(S,p,op){
       other+=Math.max(0,n.req[c]-op.cards[c]);
     }
     const race=other<left && other<3 ? .6 : 1;
-    v+=([230,133,74,43,26,16,9,5,2,0][left]||0)*race;
+    v+=(NOBLE_VALUE[left]||0)*race;
   }
   return v;
 }
@@ -1095,32 +1093,58 @@ function nobleBonuses(S,p){
   }
   return bonuses;
 }
-// 估算缺口时区分同色连取、缺货和金币替代。只统计公开牌与手里已经预留的牌。
+// 只在当前可见供应上估算。某色拿两枚后库存已低于 4，不能连续拿双枚。
+// 一次行动只能选取不同颜色、同色双枚或预留拿金中的一种。
+// 1~4 表示准备所需行动数。5 表示超过评估范围或需要等对手归还筹码。
+// one/two/... 记录至少能从公池补到 1/2/... 枚的颜色数；doubles 等只计当前库存为 4 的颜色。
+function supplyTurns(S,p,card,paid){
+  if(paid>MAXGEM)return 5;
+  let need=0, one=0, two=0, three=0, four=0, doubles=0, triples=0, quads=0;
+  for(const c of COLORS){
+    const gap=(card.cost[c]||0)-p.cards[c]-p.gems[c];
+    if(gap<=0)continue;
+    need+=gap;
+    const n=Math.min(gap,S.pool[c]);
+    if(n>=1)one++;
+    if(n>=2)two++;
+    if(n>=3)three++;
+    if(n>=4)four++;
+    if(S.pool[c]>=4){
+      if(n>=2)doubles++;
+      if(n>=3)triples++;
+      if(n>=4)quads++;
+    }
+  }
+  need-=p.gems.gold;
+  if(need<=0)return 0;
+  const gold=Math.min(3-p.reserved.length,S.pool.gold);
+  const missing=need-(one+two+three+four);
+  if(missing>gold)return 5;
+  // 按可用行动数，依次比较全三色、单双搭配和全双枚。剩余回合可补金币。
+  const m1=Math.max(Math.min(3,one),doubles?2:0);
+  if(need<=m1 || (need===1 && gold))return 1;
+  const m2=Math.max(Math.min(6,one+two),Math.min(5,one+(triples?2:doubles?1:0)),Math.min(2,doubles)*2);
+  if(need<=m2 || (gold && need<=m1+1) || need<=Math.min(2,gold))return 2;
+  const m3=Math.max(Math.min(9,one+two+three),Math.min(8,one+two+(quads?2:triples?1:0)),
+    Math.min(7,one+Math.min(2,doubles)+Math.min(2,triples)),Math.min(3,doubles)*2);
+  if(need<=m3 || (gold && need<=m2+1) || (gold>=2 && need<=m1+2) || need<=gold)return 3;
+  // 最多支付 10 枚，每种颜色至多 4 枚。如无需额外金币，四次分色必能覆盖。
+  if(missing<=0 || (gold && need<=m3+1) || (gold>=2 && need<=m2+2) || (gold>=3 && need<=m1+3))return 4;
+  return 5;
+}
 function purchasePotential(S,p,bonus,active){
   let top=0,second=0,third=0;
-  const gold=p.gems.gold;
   for(let level=0;level<=3;level++){
     const offers=level?S.rows[level]:p.reserved;
     for(const card of offers){
-      let need=0,peak=0,blocked=0,pay=0;
-      for(const c of COLORS)if(card.cost[c]){
-        const cost=card.cost[c]-p.cards[c];
-        if(cost<=0)continue;
-        pay+=cost;
-        const gap=cost-p.gems[c];
-        if(gap<=0)continue;
-        need+=gap;
-        if(gap>S.pool[c])blocked+=gap-S.pool[c];
-        peak=Math.max(peak,gap-(S.pool[c]>=4 && gap>1?1:0));
-      }
-      const gap=Math.max(0,need-gold), shortage=Math.max(0,blocked-gold);
-      const turns=Math.max(Math.ceil(gap/3),peak-gold,shortage);
-      if(pay>MAXGEM || turns>4 || shortage>2)continue;
+      let pay=0;
+      for(const c of COLORS)if(card.cost[c]>p.cards[c])pay+=card.cost[c]-p.cards[c];
+      const turns=supplyTurns(S,p,card,pay);
+      if(turns>4)continue;
       const gain=card.pts+(bonus[card.color]||0);
       const finish=p.pts+gain>=TARGET;
-      const worth=42+gain*74+Math.max(0,4-pay)*8+(finish?100:0);
+      const worth=38+gain*70+Math.max(0,5-pay)*13+(finish?100:0);
       let factor=[active ? .82 : .59,.37,.205,.104,.052][turns];
-      if(shortage)factor*=S.pool.gold && p.reserved.length<3 ? .66 : .24;
       if(!level)factor*=1.04;
       const v=worth*factor;
       if(v>top){third=second;second=top;top=v;}
@@ -1130,14 +1154,20 @@ function purchasePotential(S,p,bonus,active){
   }
   return top+second*.28+third*.10;
 }
+// 各色第一、二张折扣覆盖的低阶牌最多。后续叠色的回报取决于场上目标和贵族。
+const DISCOUNT_VALUE=[0,240,390,470,510,530];
 function positionValue(S,who){
   const p=S.players[who],op=S.players[otherWho(who)];
   const phase=Math.min(1,Math.max(p.pts,op.pts)/TARGET);
-  const count=gemN(p), discount=cardN(p);
-  const economy=discount*(96-60*phase*phase)-Math.max(0,discount-9)*13;
-  // 预留会占用行动和手牌位，连续囤牌的代价逐步增大。
-  const clutter=p.reserved.length*p.reserved.length*3;
-  const hand=(count*13-Math.max(0,count-8)*6+p.gems.gold*10)*(1-.46*phase);
+  let economy=0;
+  for(const c of COLORS){
+    const n=p.cards[c];
+    economy+=DISCOUNT_VALUE[Math.min(5,n)];
+  }
+  economy*=1-.62*phase*phase;
+  const count=gemN(p);
+  const clutter=p.reserved.length*p.reserved.length*4;
+  const hand=(count*26-Math.max(0,count-8)*9+p.gems.gold*5)*(1-.46*phase);
   return p.pts*100+economy+hand-clutter+noblePressure(S,p,op)
     +purchasePotential(S,p,nobleBonuses(S,p),S.turn===who);
 }
@@ -1162,6 +1192,7 @@ function moveRanks(S,turn,moves){
   const p=S.players[turn], op=S.players[otherWho(turn)];
   const ours=nobleBonuses(S,p), theirs=nobleBonuses(S,op);
   const wants={white:0,blue:0,green:0,red:0,black:0};
+  const second={...wants};
   const pressure={white:0,blue:0,green:0,red:0,black:0};
   for(const n of S.nobles){
     for(const c of COLORS)if(p.cards[c]<n.req[c])pressure[c]+=7;
@@ -1173,14 +1204,19 @@ function moveRanks(S,turn,moves){
     if(!gap || gap>6)continue;
     let weight=(7+5*(card.pts+(ours[card.color]||0)))/(gap+1);
     if(!L)weight*=1.45;
-    for(const c of COLORS)if(card.cost[c]>p.cards[c]+p.gems[c])wants[c]+=weight;
+    for(const c of COLORS){
+      const deficit=(card.cost[c]||0)-p.cards[c]-p.gems[c];
+      if(deficit>0)wants[c]+=weight;
+      if(deficit>=2 && gap>=2)second[c]+=weight;
+    }
   }
   return moves.map(m=>{
     let priority=0;
     if(m.t==='gems'){
       const same=m.gs.length===2 && m.gs[0]===m.gs[1];
-      priority=m.gs.length*9+(same?14:0);
-      for(const c of m.gs)priority+=wants[c]+(S.pool[c]===1?3:0);
+      priority=m.gs.length*9;
+      if(same)priority+=wants[m.gs[0]]+second[m.gs[0]]+14;
+      else for(const c of m.gs)priority+=wants[c]+(S.pool[c]===1?3:0);
     }else{
       const c=m.c, gain=c.pts+(ours[c.color]||0), threat=c.pts+(theirs[c.color]||0);
       const deny=m.L && canBuy(op,c)?(op.pts+threat>=TARGET?2800:threat*28):0;
@@ -1250,18 +1286,30 @@ function searchAI(S,depth,alpha,beta,pers,cfg,deadline){
   }
   return best;
 }
+// 先检查是否能拦住对方或让手里的高分牌立即可买，再计入占用预留位的机会成本。
+function reserveCost(S,next,who,m,canDevelop){
+  if(m.t!=='res' || !canDevelop)return 0;
+  const p=S.players[who], q=next.players[who], op=S.players[otherWho(who)];
+  if(canBuy(op,m.c))return 0;
+  for(const c of q.reserved){
+    if(c.pts>=2 && canBuy(q,c) && !canBuy(p,c))return 0;
+  }
+  return 29+p.reserved.length*10;
+}
 function strongChoose(S0,who,cfg){
   const moves=allMoves(S0,who);
   if(!moves.length)return null;
   // 不让搜索看见尚未翻开的牌。正式出牌时才从原始牌堆补牌。
   const board={...S0,decks:{1:[],2:[],3:[]}};
   const deadline=performance.now()+(cfg.time||350);
+  const canDevelop=moves.some(m=>m.t==='buy');
   let roots=moves.map(m=>{
     const state=applyMove(board,who,m);
     const forced=state.over?terminalValue(state,who):state.finalRound?lastReply(state,who):winningThreat(state,who);
     const score=forced??evalState(state,who);
     const jitter=forced===null && cfg.noise?(Math.random()*2-1)*cfg.noise:0;
-    return {m,state,forced,jitter,v:score+jitter};
+    const bias=jitter-(forced===null?reserveCost(board,state,who,m,canDevelop):0);
+    return {m,state,forced,bias,v:score+bias};
   });
   roots.sort((a,b)=>b.v-a.v);
   if(board.finalRound || roots[0].forced>0)return roots[0].m;
@@ -1276,7 +1324,7 @@ function strongChoose(S0,who,cfg){
     try{
       for(const r of roots){
         if(performance.now()>deadline)throw AI_TIMEOUT;
-        r.next=r.forced??(searchAI(r.state,d-1,alpha-r.jitter,AI_BIG,who,cfg,deadline)+r.jitter);
+        r.next=r.forced??(searchAI(r.state,d-1,alpha-r.bias,AI_BIG,who,cfg,deadline)+r.bias);
         alpha=Math.max(alpha,r.next);
       }
     }catch(e){if(e===AI_TIMEOUT)break;throw e;}
